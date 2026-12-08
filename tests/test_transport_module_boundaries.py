@@ -92,7 +92,7 @@ class TransportModuleBoundaryTests(unittest.TestCase):
             (next(n for n in connection_class.body if isinstance(n, ast.AsyncFunctionDef)
                   and n.name == "async_send_collector"), ("_arm_before_write",)),
             (next(n for n in connection_class.body if isinstance(n, ast.AsyncFunctionDef)
-                  and n.name == "_read_loop"), ("_deliver_unframed_modbus",)),
+                  and n.name == "_read_loop"), ("_deliver_unframed_modbus", "_skip_unframed_modbus")),
         ):
             for name in names:
                 extension = ("FunctionDef", name)

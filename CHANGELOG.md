@@ -35,6 +35,13 @@ the GitHub release body should be rendered from the matching version section her
   unavailable for one poll. An unanswered heartbeat holds the queue for at
   most two seconds.
 
+- Keep the collector session when a logger answers a read with a bare Modbus
+  RTU reply whose register range cannot be told apart from another read of the
+  same length (#39). The reply is discarded, so it never becomes telemetry,
+  and only that one request fails; the read layer asks again on the same
+  socket. Before, the session was closed and every inverter entity went
+  unavailable for one poll.
+
 - Restore the previous collector connection after active Shadow Learning even
   when a cloud command times out or its reply is lost. Stop dispatch and briefly
   filter late writes; do not retry or mark an uncertain command as confirmed.

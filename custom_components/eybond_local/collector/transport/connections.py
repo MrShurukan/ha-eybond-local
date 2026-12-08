@@ -39,6 +39,7 @@ from .diagnostic_modbus import (
     DiagnosticModbusSession,
     FramedModbusFallbackClaim,
     ModbusDiagnosticClaim,
+    is_valid_framed_fallback_request,
 )
 from .diagnostic_pi30 import DiagnosticPi30Session
 from .send_ownership import SocketSendOwner, finish_request_future
@@ -281,7 +282,10 @@ class _CollectorConnection:
                     if fcode != FC_FORWARD_TO_DEVICE or runtime_modbus.closed:
                         return
                     allow_data, allow_exception = runtime_modbus.register_framed_read(payload)
-                    if runtime_modbus.fallback_fenced or not (allow_data or allow_exception):
+                    # A read whose shape is ambiguous still gets its claim: the
+                    # reader then discards its bare reply instead of closing the
+                    # session. Writes and fenced sockets stay claim-less.
+                    if runtime_modbus.fallback_fenced or not is_valid_framed_fallback_request(payload):
                         return
                     prefixed_reader = self._prefixed_reader
                     min_reply_pos = (
@@ -713,6 +717,28 @@ class _CollectorConnection:
             if not fb.future.done():
                 fb.future.set_result((synthetic_header, rtu_frame))
 
+        def _skip_unframed_modbus(
+            fb: FramedModbusFallbackClaim, rtu_frame: bytes,
+        ) -> None:
+            # CRC-valid RTU of the right shape, but more than one register range
+            # has that shape on this socket. Deliver nothing and fail only the
+            # request: its caller asks again on this still-aligned stream, and
+            # no bare reply is attributed on this socket afterwards.
+            observed_at = monotonic()
+            self._last_liveness_monotonic = observed_at
+            self._empty_forward_replies.forget(fb.tid)
+            logger.warning(
+                "Discarded unframed Modbus RTU reply that names no single register range "
+                "remote=%s tid=%d slave=%d fc=%d bytes=%d; session kept, request failed",
+                self._collector.remote_ip,
+                fb.tid,
+                rtu_frame[0],
+                rtu_frame[1],
+                len(rtu_frame),
+            )
+            if not fb.future.done():
+                fb.future.set_exception(TimeoutError("collector_unframed_reply_unattributed"))
+
         try:
             while not auxiliary.closed:
                 padding_boundary = self._empty_forward_replies.take_padding_boundary()
@@ -742,6 +768,7 @@ class _CollectorConnection:
                     header_timeout=_FRAMED_HEADER_COMPLETION_TIMEOUT,
                     payload_timeout=_FRAMED_PAYLOAD_COMPLETION_TIMEOUT,
                     on_delivery=_deliver_unframed_modbus,
+                    on_skip=_skip_unframed_modbus,
                 ):
                     continue
                 try:

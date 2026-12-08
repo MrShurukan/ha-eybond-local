@@ -20,7 +20,15 @@ from custom_components.eybond_local.collector.protocol import (
     decode_header,
 )
 from custom_components.eybond_local.collector.transport import connections as connections_mod
+from custom_components.eybond_local.collector.transport.auxiliary_session import (
+    AuxiliaryReadSession,
+)
+from custom_components.eybond_local.collector.transport.common import _PrefixedAsyncReader
 from custom_components.eybond_local.collector.transport.connections import _CollectorConnection
+from custom_components.eybond_local.collector.transport.diagnostic_modbus import (
+    DiagnosticModbusSession,
+    FramedModbusFallbackClaim,
+)
 from custom_components.eybond_local.payload.modbus import (
     build_read_request,
     build_write_multiple_request,
@@ -501,35 +509,39 @@ class FramedModbusFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         for first_reply_kind in ("wrapped", "bare"):
             with self.subTest(first_reply_kind=first_reply_kind):
-                c, reader, writer, run = await self._open()
+                c, reader, writer, _run = await self._open()
                 r1, tid1 = await self._send_forward(c, writer, build_read_request(1, 100, 10))
                 first_wire = _eybond_frame(tid1, payload=rtu_a) if first_reply_kind == "wrapped" else rtu_a
                 reader.feed_data(first_wire)
                 self.assertEqual(await asyncio.wait_for(r1, 1.0), rtu_a)
                 self.assertTrue(c.connected)
                 self.assertFalse(c._runtime_modbus.fallback_fenced)
+                stamped = c.last_framed_exchange_monotonic
 
                 # Same (slave=1, fc=3, count=10) read at a different register address B=200.
                 r2, _tid2 = await self._send_forward(c, writer, build_read_request(1, 200, 10))
-                # Delayed bare duplicate of A arrives AFTER B was written.
+                # Delayed bare duplicate of A arrives AFTER B was written. It is
+                # not B's reply: B gets nothing and only B fails.
                 reader.feed_data(rtu_a)
+                with self.assertRaisesRegex(TimeoutError, "collector_unframed_reply_unattributed"):
+                    await asyncio.wait_for(r2, 1.0)
+                self.assertTrue(c.connected)
+                self.assertFalse(writer.closed)
+                self.assertTrue(c._runtime_modbus.fallback_fenced)
+                self.assertEqual(c.last_framed_exchange_monotonic, stamped)
 
-                await asyncio.wait_for(run, 1.0)
-                with self.assertRaises(ConnectionError):
-                    await r2
-                self.assertTrue(writer.closed)
-                self.assertFalse(c.connected)
-                self.assertEqual(
-                    c.collector_info.last_disconnect_reason,
-                    "collector_frame_length_invalid",
-                )
+                # B asked again is answered by TID on the same socket.
+                r3, tid3 = await self._send_forward(c, writer, build_read_request(1, 200, 10))
+                reader.feed_data(_eybond_frame(tid3, payload=rtu_b))
+                self.assertEqual(await asyncio.wait_for(r3, 1.0), rtu_b)
+                self.assertTrue(c.connected)
                 await c.disconnect()
 
         # If B receives a correctly framed EyeBond reply, it succeeds by TID, while
         # a subsequent read R3 back at A still declines bare attribution.
         for first_reply_kind in ("wrapped", "bare"):
             with self.subTest(framed_b_after=first_reply_kind):
-                c, reader, writer, run = await self._open()
+                c, reader, writer, _run = await self._open()
                 r1, tid1 = await self._send_forward(c, writer, build_read_request(1, 100, 10))
                 first_wire = _eybond_frame(tid1, payload=rtu_a) if first_reply_kind == "wrapped" else rtu_a
                 reader.feed_data(first_wire)
@@ -542,34 +554,92 @@ class FramedModbusFallbackTests(unittest.IsolatedAsyncioTestCase):
 
                 r3, _tid3 = await self._send_forward(c, writer, build_read_request(1, 100, 10))
                 reader.feed_data(rtu_b)
-                await asyncio.wait_for(run, 1.0)
-                with self.assertRaises(ConnectionError):
-                    await r3
-                self.assertTrue(writer.closed)
-                self.assertFalse(c.connected)
-                self.assertEqual(
-                    c.collector_info.last_disconnect_reason,
-                    "collector_frame_length_invalid",
-                )
+                with self.assertRaisesRegex(TimeoutError, "collector_unframed_reply_unattributed"):
+                    await asyncio.wait_for(r3, 1.0)
+                self.assertTrue(c.connected)
+                r4, tid4 = await self._send_forward(c, writer, build_read_request(1, 100, 10))
+                reader.feed_data(_eybond_frame(tid4, payload=rtu_a))
+                self.assertEqual(await asyncio.wait_for(r4, 1.0), rtu_a)
                 await c.disconnect()
 
         # Delayed bare exception after a completed read at A (even when B has a
-        # different count) cannot be attributed to B and fails closed.
+        # different count) cannot be attributed to B: B fails, the session stays.
         with patch.object(connections_mod, "_FRAMED_HEADER_COMPLETION_TIMEOUT", 0.03):
-            c, reader, writer, run = await self._open()
+            c, reader, writer, _run = await self._open()
             r1, tid1 = await self._send_forward(c, writer, build_read_request(1, 100, 10))
             reader.feed_data(_eybond_frame(tid1, payload=rtu_a))
             self.assertEqual(await asyncio.wait_for(r1, 1.0), rtu_a)
 
             r2, _tid2 = await self._send_forward(c, writer, build_read_request(1, 200, 1))
             reader.feed_data(_crc(bytes((1, 0x83, 2))))
-            await asyncio.wait_for(run, 1.0)
-            with self.assertRaises(ConnectionError):
-                await r2
-            self.assertTrue(writer.closed)
-            self.assertFalse(c.connected)
-            self.assertEqual(
-                c.collector_info.last_disconnect_reason,
-                "collector_frame_header_timeout",
-            )
+            with self.assertRaisesRegex(TimeoutError, "collector_unframed_reply_unattributed"):
+                await asyncio.wait_for(r2, 1.0)
+            self.assertTrue(c.connected)
+            self.assertFalse(writer.closed)
+
+            r3, tid3 = await self._send_forward(c, writer, build_read_request(1, 200, 1))
+            reply_200 = _crc(bytes.fromhex("0103027a02"))
+            reader.feed_data(_eybond_frame(tid3, payload=reply_200))
+            self.assertEqual(await asyncio.wait_for(r3, 1.0), reply_200)
+            self.assertTrue(c.connected)
             await c.disconnect()
+
+    async def test_bare_reply_of_an_ambiguous_single_register_read_fails_only_that_request(self):
+        # 2026-12-08 capture, 12:22:01: 171x1 had been read on the socket, then
+        # 184x1 came back as a bare seven-byte RTU reply and the session was
+        # closed after a two-second wait for the rest of an EyeBond header.
+        c, reader, writer, _ = await self._open()
+        r1, tid1 = await self._send_forward(c, writer, build_read_request(1, 171, 1))
+        reply_171 = _crc(bytes.fromhex("0103023501"))
+        reader.feed_data(_eybond_frame(tid1, payload=reply_171))
+        self.assertEqual(await asyncio.wait_for(r1, 1.0), reply_171)
+
+        r2, tid2 = await self._send_forward(c, writer, build_read_request(1, 184, 1))
+        bare_184 = _crc(bytes.fromhex("0103020a00"))
+        reader.feed_data(bare_184)
+        with self.assertRaisesRegex(TimeoutError, "collector_unframed_reply_unattributed"):
+            await asyncio.wait_for(r2, 0.5)
+        self.assertTrue(c.connected)
+        self.assertFalse(writer.closed)
+
+        # The caller asks again. A wrapped duplicate of the skipped reply is
+        # late for its TID and changes nothing; the new read gets its own.
+        r3, tid3 = await self._send_forward(c, writer, build_read_request(1, 184, 1))
+        fresh_184 = _crc(bytes.fromhex("0103020b00"))
+        reader.feed_data(_eybond_frame(tid2, payload=bare_184) + _eybond_frame(tid3, payload=fresh_184))
+        self.assertEqual(await asyncio.wait_for(r3, 1.0), fresh_184)
+        self.assertTrue(c.connected)
+
+    async def test_ambiguous_bare_reply_without_a_skip_handler_is_pushed_back(self):
+        session = DiagnosticModbusSession(strict_write_echo=False, reason_prefix="raw_modbus")
+        guard = AuxiliaryReadSession()
+        bare = _crc(bytes.fromhex("0103140000000000") + bytes(15))
+        stream = asyncio.StreamReader()
+        stream.feed_data(bare + b"\x00")
+        prefixed = _PrefixedAsyncReader(stream)
+        delivered: list[bytes] = []
+        fut = asyncio.get_running_loop().create_future()
+        session.framed_fallback = FramedModbusFallbackClaim(
+            request=build_read_request(1, 100, 10),
+            future=fut,
+            deadline=asyncio.get_running_loop().time() + 1.0,
+            tid=500,
+            devcode=0x0001,
+            devaddr=255,
+            allow_data=False,
+        )
+        first_byte = await prefixed.readexactly(1)
+        self.assertFalse(
+            await session.consume_framed_fallback(
+                prefixed,
+                first_byte,
+                guard,
+                first_pos=0,
+                header_timeout=0.5,
+                payload_timeout=0.5,
+                on_delivery=lambda _fb, frame: delivered.append(frame),
+            )
+        )
+        self.assertEqual(delivered, [])
+        self.assertFalse(fut.done())
+        self.assertEqual(first_byte + prefixed.peek_buffered(len(bare) - 1), bare)

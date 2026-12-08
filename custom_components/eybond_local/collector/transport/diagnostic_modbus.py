@@ -197,13 +197,19 @@ class DiagnosticModbusSession(RawDiagnosticSession):
         header_timeout: float,
         payload_timeout: float,
         on_delivery: Callable[[FramedModbusFallbackClaim, bytes], None],
+        on_skip: Callable[[FramedModbusFallbackClaim, bytes], None] | None = None,
     ) -> bool:
-        """Accept a validated unframed Modbus RTU read reply for an in-flight FC4 request.
+        """Consume a CRC-valid unframed Modbus RTU reply for an in-flight FC4 read.
 
         Unlike ``consume``, this never fails a mismatched or non-CRC lookahead
         directly: any non-matching or invalid candidate is pushed back via
         ``reader.unread(...)`` so normal EyeBond framing (and its fail-closed
         header/empty-reply rules) remains authoritative.
+
+        A reply that cannot be attributed to one register range (``allow_data``
+        or ``allow_exception`` false) is not delivered: ``on_skip`` receives it
+        instead. The bytes are still an exact, CRC-valid frame boundary, so the
+        owner can keep the socket and fail only the request.
         """
         fb = self.framed_fallback
         if fb is None or fb.future.done() or self.closed:
@@ -229,9 +235,23 @@ class DiagnosticModbusSession(RawDiagnosticSession):
         function = await take(1, header_timeout)
         is_data = function[0] == request[1]
         is_exception = function[0] == (request[1] | 0x80)
-        if not ((is_data and fb.allow_data) or (is_exception and fb.allow_exception)):
+        if not (is_data or is_exception):
             reader.unread(function)
             return False
+        # (slave, fc, count) names a register range only while this socket has
+        # read exactly one range of that shape.
+        attributable = (is_data and fb.allow_data) or (is_exception and fb.allow_exception)
+
+        def _settle(candidate: bytes) -> bool:
+            if not attributable:
+                if on_skip is None:
+                    reader.unread(candidate[1:])
+                    return False
+                on_skip(fb, candidate)
+            else:
+                on_delivery(fb, candidate)
+            return True
+
         third = await take(1, header_timeout)
         prefix = first + function + third
         self.received = prefix
@@ -261,8 +281,7 @@ class DiagnosticModbusSession(RawDiagnosticSession):
                     ):
                         reader.unread(candidate[1:])
                         return False
-            on_delivery(fb, candidate)
-            return True
+            return _settle(candidate)
 
         header_candidate = prefix + await take(HEADER_SIZE - len(prefix), header_timeout)
         self.received = header_candidate
@@ -286,8 +305,7 @@ class DiagnosticModbusSession(RawDiagnosticSession):
             reader.unread(candidate[1:])
             return False
 
-        on_delivery(fb, candidate)
-        return True
+        return _settle(candidate)
 
     def validate_request(self, payload: bytes) -> None:
         """Accept one addressed RTU read or write before acquiring the socket."""
